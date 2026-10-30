@@ -1,0 +1,12 @@
+[package]
+name = "token_wrap_workspace_tests"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+anyhow = "1"
+near-sdk = { workspace = true, features = ["unit-testing"] }
+near-workspaces = "=0.23.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+token_wrap = { path = "../contracts/token_wrap" }

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["contracts/*", "test-contracts/*", "tests"]
+
+[workspace.package]
+edition = "2024"
+repository = "https://github.com/NoirWallet/token-wrap.git"
+
+[workspace.dependencies]
+near-sdk = "=5.29.1"
+near-plugins = "=0.5.3"

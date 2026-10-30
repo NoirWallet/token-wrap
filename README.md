@@ -1,0 +1,147 @@
+# Token Wrap
+
+Two NEAR contracts: `token_wrap_factory` publishes shared global code and creates
+keyless `token_wrap` subaccounts. Each wrap exchanges one underlying NEP-141
+token against multiple wrapped NEP-141 tokens at 1:1 in raw token units, with
+independent owner, token addresses, and liquidity accounting. Each pair needs
+compatible units; the contract does not adjust for different decimal precision.
+
+## Build and initialize
+
+```sh
+make build
+```
+
+This requires `cargo-near` and builds optimized WASM with `cargo near`.
+The build produces `res/token_wrap_factory.wasm` and `res/token_wrap.wasm`.
+For reproducible release artifacts, commit the complete source tree, ensure
+Docker is available, and run `make release`. This uses the pinned `cargo-near`
+container and writes `res/token_wrap_release.wasm` and
+`res/token_wrap_factory_release.wasm`.
+
+Deploy the factory as an ordinary contract and initialize it from the factory
+account in the same transaction:
+
+```json
+{"admin_id":"admin.near"}
+```
+
+The factory uses `near-plugins` access control. `admin_id` starts as its super
+admin and has the `Admin` role. Accounts with that role call `publish_wrap_code`
+with raw `token_wrap.wasm` bytes as the call input, not JSON. Attach at least
+`WASM byte length * storage byte cost * 10` yoctoNEAR. `get_latest_wrap_code_hash` returns the published code hash. The published hash changes
+only after the global deployment succeeds; a failed publication refunds the
+deposit.
+
+The factory itself is upgraded through the plugin's `up_stage_code` and
+`up_deploy_code`. `Admin` can stage and deploy; the super admin can delegate
+those permissions through `CodeStager` and `CodeDeployer` roles. The current
+`migrate_state` supports same-layout upgrades. Publishing a new global hash
+does not switch existing wraps automatically; each owner can upgrade their wrap.
+
+Only accounts with the `Admin` or `WrapCreator` role can call `create_wrap`.
+The super admin can grant `WrapCreator` through the plugin's ACL methods. Pass
+a single account-label prefix, the underlying FT account ID, one or more
+`wrapped_token_ids`, the expected published hash, an `operators` array, and
+optionally an `owner_id` for the new wrap's owner:
+
+```json
+{"prefix":"stable","underlying_token_id":"token.near","wrapped_token_ids":["wrapped-a.near","wrapped-b.near"],"expected_code_hash":"<hash from get_latest_wrap_code_hash>","operators":["operator.near"]}
+```
+
+Attach enough NEAR to fund the new account and its storage; the factory does
+not enforce a minimum. The full attached deposit funds `stable.<factory>`.
+The factory creates the account, attaches the global code by hash, and calls
+`new` in one batch.
+If `owner_id` is omitted, the caller becomes that wrap's owner. The factory
+does not store created account IDs. Reusing a prefix fails at account creation.
+On failure, the factory refunds the full creation deposit to the caller.
+
+Each wrap account needs enough NEAR for the 1 yoctoNEAR attached to its outgoing
+`ft_transfer` calls. Register it with every configured FT contract before funding it, and
+register swap recipients with the output FT contract.
+
+## Use
+
+Any account can supply shared liquidity by calling any configured token's
+`ft_transfer_call` with the contract account as `receiver_id`, a raw-unit
+`amount`, and `msg: "{\"type\":\"deposit\"}"`. Deposits are not tracked by sender; the owner
+or an operator can withdraw them. Plain `ft_transfer` does not call
+`ft_on_transfer`, so direct transfers to a wrap are not recorded as available
+liquidity and cannot be withdrawn through this contract. Deposits and swaps
+attach 1 yoctoNEAR to the FT contract's `ft_transfer_call`.
+
+To exchange underlying for a wrapped token, the user calls the underlying
+token's `ft_transfer_call` with `receiver_id` set to the wrap account and
+`msg: "{\"type\":\"wrap\",\"wrapped_token_id\":\"wrapped-a.near\"}"`.
+To exchange any wrapped token back to underlying, call that wrapped token's
+`ft_transfer_call` with `msg: "{\"type\":\"unwrap\"}"`. Direct wrapped-to-wrapped
+swaps are not supported. The contract sends the same raw-unit amount to
+`sender_id`. Unsupported tokens, invalid messages or targets, and insufficient
+output liquidity fail `ft_on_transfer` with a reason in that receipt. The input
+token's standard `ft_resolve_transfer` then refunds the transfer. If the
+outgoing `ft_transfer` fails, the swap callback restores its accounting and
+returns the full input amount for the same refund path. The final
+`ft_transfer_call` result may still be successful with zero tokens used; inspect
+the inner receipt to see the rejection reason. The incoming amount
+is never available for withdrawal until the outgoing transfer succeeds.
+
+The owner or an operator calls `withdraw` with exactly 1 yoctoNEAR:
+
+```json
+{"token_id":"token.near","receiver_id":"owner.near","amount":"100"}
+```
+
+Only settled, available liquidity can be withdrawn. A failed FT transfer
+restores that liquidity. The owner can add or remove operators by calling
+`set_operator` with `{"operator_id":"operator.near","enabled":true}` or
+`{"operator_id":"operator.near","enabled":false}` and exactly 1 yoctoNEAR.
+The owner manages wrapped tokens with `set_wrapped_token` and exactly 1
+yoctoNEAR, for example `{"token_id":"wrapped-c.near","enabled":true}`.
+A wrapped token can be removed only after its tracked balance is withdrawn
+and all pending transfers have settled.
+Operators can withdraw to any receiver. The owner can call `transfer_ownership` with a
+`new_owner_id` and exactly 1 yoctoNEAR to assign a new owner. The owner can
+also call `set_paused` with `{"paused":true}` or `{"paused":false}` and exactly
+1 yoctoNEAR. While paused, new deposits and swaps fail with a reason; the input
+token's resolver refunds them. Existing transfers still settle, and authorized
+withdrawals remain available.
+Ownership transfer keeps the existing operators; the new owner can revoke them.
+`get_state` returns the owner, operators, underlying token, a map of wrapped
+token IDs to available/in-flight amounts, underlying accounting, pause status,
+and upgrade status. All amounts are JSON decimal strings. Each
+wrap keeps an empty SDK root state and stores its data under fixed storage keys
+and one accounting key per wrapped token.
+
+## Upgrade a wrap
+
+After an admin publishes new global code, the wrap owner calls
+`upgrade_to_latest` with exactly 1 yoctoNEAR and the expected hash from the
+factory's `get_latest_wrap_code_hash` view:
+
+```json
+{"expected_code_hash":"<published hash>"}
+```
+
+Pause the wrap and wait for pending swaps to settle before upgrading. The wrap
+must have no pending swaps or withdrawals. It checks the factory's
+current hash, then switches its own code reference and validates the stored
+state in one batch. A failed hash check or code switch unlocks the old code
+for another attempt. While an upgrade is pending, incoming FT transfers fail
+and are refunded by the input token's resolver; withdrawals are rejected. The pause state remains set
+after upgrading until the owner resumes transfers. Future wrap code must retain
+the fixed storage keys, `validate_upgrade`, and `on_upgrade_complete` callback;
+changing stored value formats still requires an explicit migration.
+
+## Verify
+
+```sh
+make unittest
+make lint
+make sandbox
+```
+
+`make sandbox` builds the production WASM and a test-only NEP-141 token, then
+runs near-workspaces against a local NEAR sandbox. The callback gas test uses
+maximum-length token and user account IDs with 513 wrapped tokens. If the
+sandbox binary is already installed, set `NEAR_SANDBOX_BIN_PATH` to its path.
