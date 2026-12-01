@@ -79,8 +79,8 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
     for account_id in [underlying.id(), wrapped.id(), user.id()] {
         assert_eq!(account_id.as_str().len(), MAX_ACCOUNT_LEN);
     }
-    for token in [&underlying, &wrapped] {
-        token.call("new").args_json(json!({ "owner_id": root.id(), "total_supply": "1000" })).transact().await?.into_result()?;
+    for (token, decimals) in [(&underlying, 7), (&wrapped, 6)] {
+        token.call("new").args_json(json!({ "owner_id": root.id(), "total_supply": "1000", "decimals": decimals })).transact().await?.into_result()?;
     }
 
     let factory = worker.dev_deploy(&factory_code).await?;
@@ -116,6 +116,18 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
             token.call("register").args_json(json!({ "account_id": account_id })).transact().await?.into_result()?;
         }
     }
+    for enabled in [false, true] {
+        let changed: bool = root
+            .call(&wrap_id, "set_wrapped_token")
+            .args_json(json!({ "token_id": wrapped.id(), "enabled": enabled }))
+            .deposit(NearToken::from_yoctonear(1))
+            .max_gas()
+            .transact()
+            .await?
+            .into_result()?
+            .json()?;
+        assert!(changed);
+    }
     let funded: U128 = root
         .call(wrapped.id(), "ft_transfer_call")
         .args_json(json!({ "receiver_id": wrap_id, "amount": "100", "memo": null, "msg": r#"{"type":"deposit"}"# }))
@@ -126,6 +138,18 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
         .into_result()?
         .json()?;
     assert_eq!(funded.0, 100);
+    for (token, decimals) in [(&underlying, 7), (&wrapped, 6)] {
+        let synced: u8 = root
+            .call(&wrap_id, "sync_token_decimals")
+            .args_json(json!({ "token_id": token.id() }))
+            .deposit(NearToken::from_yoctonear(1))
+            .max_gas()
+            .transact()
+            .await?
+            .into_result()?
+            .json()?;
+        assert_eq!(synced, decimals);
+    }
     root.call(underlying.id(), "ft_transfer")
         .args_json(json!({ "receiver_id": user.id(), "amount": "20", "memo": null }))
         .deposit(NearToken::from_yoctonear(1))
@@ -156,9 +180,23 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
     assert!(large_set_gas < Gas::from_tgas(20).as_gas(), "Large-set callback used {large_set_gas} gas");
     assert!(large_set_gas <= small_set_gas + Gas::from_tgas(2).as_gas(), "Callback grew from {small_set_gas} to {large_set_gas} gas");
     assert_eq!(balance(&underlying, user.id()).await?, 0);
-    assert_eq!(balance(&wrapped, user.id()).await?, 20);
+    assert_eq!(balance(&wrapped, user.id()).await?, 2);
     assert_eq!(balance(&underlying, &wrap_id).await?, 20);
-    assert_eq!(balance(&wrapped, &wrap_id).await?, 80);
+    assert_eq!(balance(&wrapped, &wrap_id).await?, 98);
     eprintln!("on_swap_complete gas: one wrapped token {small_set_gas}, {} wrapped tokens {large_set_gas}", wrapped_ids.len());
+
+    let result = user
+        .call(wrapped.id(), "ft_transfer_call")
+        .args_json(json!({ "receiver_id": wrap_id, "amount": "1", "memo": null, "msg": r#"{"type":"unwrap"}"# }))
+        .deposit(NearToken::from_yoctonear(1))
+        .max_gas()
+        .transact()
+        .await?;
+    assert!(result.receipt_failures().is_empty(), "Unwrap receipts failed: {result:?}");
+    assert_eq!(result.into_result()?.json::<U128>()?.0, 1);
+    assert_eq!(balance(&underlying, user.id()).await?, 10);
+    assert_eq!(balance(&wrapped, user.id()).await?, 1);
+    assert_eq!(balance(&underlying, &wrap_id).await?, 10);
+    assert_eq!(balance(&wrapped, &wrap_id).await?, 99);
     Ok(())
 }

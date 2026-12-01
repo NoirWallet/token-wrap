@@ -2,9 +2,8 @@
 
 Two NEAR contracts: `token_wrap_factory` publishes shared global code and creates
 keyless `token_wrap` subaccounts. Each wrap exchanges one underlying NEP-141
-token against multiple wrapped NEP-141 tokens at 1:1 in raw token units, with
-independent owner, token addresses, and liquidity accounting. Each pair needs
-compatible units; the contract does not adjust for different decimal precision.
+token against multiple wrapped NEP-141 tokens at 1:1 after decimal conversion,
+with independent owner, token addresses, and liquidity accounting.
 
 ## Build and initialize
 
@@ -61,6 +60,12 @@ Each wrap account needs enough NEAR for the 1 yoctoNEAR attached to its outgoing
 `ft_transfer` calls. Register it with every configured FT contract before funding it, and
 register swap recipients with the output FT contract.
 
+Before swapping, the owner calls `sync_token_decimals` for each token with
+`{"token_id":"token.near"}` and exactly 1 yoctoNEAR. The wrap reads
+`ft_metadata().decimals` and returns the stored precision. Repeated calls
+return the existing precision. `get_state` shows the synced values in
+`token_decimals`.
+
 ## Use
 
 Any account can supply shared liquidity by calling any configured token's
@@ -76,9 +81,12 @@ token's `ft_transfer_call` with `receiver_id` set to the wrap account and
 `msg: "{\"type\":\"wrap\",\"wrapped_token_id\":\"wrapped-a.near\"}"`.
 To exchange any wrapped token back to underlying, call that wrapped token's
 `ft_transfer_call` with `msg: "{\"type\":\"unwrap\"}"`. Direct wrapped-to-wrapped
-swaps are not supported. The contract sends the same raw-unit amount to
-`sender_id`. Unsupported tokens, invalid messages or targets, and insufficient
-output liquidity fail `ft_on_transfer` with a reason in that receipt. The input
+swaps are not supported. The contract sends the same token quantity to
+`sender_id` after adjusting for the output token's decimals. Swaps require both
+precisions to be synced and an exact output amount. For example, with 18 input
+decimals and 6 output decimals, the input must be a multiple of `10^12` raw
+units. Unsupported tokens, invalid messages or targets, and insufficient
+output liquidity also fail `ft_on_transfer` with a reason in that receipt. The input
 token's standard `ft_resolve_transfer` then refunds the transfer. If the
 outgoing `ft_transfer` fails, the swap callback restores its accounting and
 returns the full input amount for the same refund path. The final
@@ -98,8 +106,10 @@ restores that liquidity. The owner can add or remove operators by calling
 `{"operator_id":"operator.near","enabled":false}` and exactly 1 yoctoNEAR.
 The owner manages wrapped tokens with `set_wrapped_token` and exactly 1
 yoctoNEAR, for example `{"token_id":"wrapped-c.near","enabled":true}`.
-A wrapped token can be removed only after its tracked balance is withdrawn
-and all pending transfers have settled.
+After adding a wrapped token, call `sync_token_decimals` before enabling swaps
+for that pair. A wrapped token can be removed only after its tracked balance
+is withdrawn and all pending transfers have settled. Removal clears its
+stored decimals.
 Operators can withdraw to any receiver. The owner can call `transfer_ownership` with a
 `new_owner_id` and exactly 1 yoctoNEAR to assign a new owner. The owner can
 also call `set_paused` with `{"paused":true}` or `{"paused":false}` and exactly
@@ -129,9 +139,12 @@ current hash, then switches its own code reference and validates the stored
 state in one batch. A failed hash check or code switch unlocks the old code
 for another attempt. While an upgrade is pending, incoming FT transfers fail
 and are refunded by the input token's resolver; withdrawals are rejected. The pause state remains set
-after upgrading until the owner resumes transfers. Future wrap code must retain
-the fixed storage keys, `validate_upgrade`, and `on_upgrade_complete` callback;
-changing stored value formats still requires an explicit migration.
+after upgrading until the owner resumes transfers. When upgrading from a version
+without decimal conversion, sync both tokens in each pair before resuming swaps.
+The upgrade preserves existing balances. For pairs with different decimals, use
+code that supports decimal conversion when upgrading or rolling back. Future wrap
+code must retain `validate_upgrade` and `on_upgrade_complete`. Changes to stored
+state still require an explicit migration.
 
 ## Verify
 

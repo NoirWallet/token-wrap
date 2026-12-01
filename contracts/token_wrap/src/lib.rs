@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use near_contract_standards::fungible_token::core::ext_ft_core;
+use near_contract_standards::fungible_token::{
+    core::ext_ft_core,
+    metadata::{FungibleTokenMetadata, ext_ft_metadata},
+};
 use near_sdk::{
-    AccountId, Gas, NearToken, PanicOnDefault, Promise, PromiseOrValue, assert_one_yocto,
+    AccountId, Gas, NearToken, PanicOnDefault, Promise, PromiseError, PromiseOrValue, assert_one_yocto,
     borsh::{BorshDeserialize, BorshSerialize},
     env, ext_contract, is_promise_success,
     json_types::U128,
@@ -12,9 +15,11 @@ use near_sdk::{
 
 const GAS_FT_TRANSFER: Gas = Gas::from_tgas(30);
 const GAS_CALLBACK: Gas = Gas::from_tgas(30);
+const GAS_FT_METADATA: Gas = Gas::from_tgas(20);
 const OWNER_KEY: &[u8] = b"owner_id";
 const UNDERLYING_TOKEN_KEY: &[u8] = b"underlying_token_id";
 const WRAPPED_TOKENS_KEY: &[u8] = b"wrapped_token_ids";
+const TOKEN_DECIMALS_KEY: &[u8] = b"token_decimals";
 const UNDERLYING_ACCOUNTING_KEY: &[u8] = b"underlying_accounting";
 const WRAPPED_ACCOUNTING_PREFIX: &[u8] = b"wrapped_accounting:";
 const UPGRADING_KEY: &[u8] = b"upgrading";
@@ -74,6 +79,7 @@ pub struct StateView {
     pub underlying_token_id: AccountId,
     pub underlying: TokenAccounting,
     pub wrapped: BTreeMap<AccountId, TokenAccounting>,
+    pub token_decimals: BTreeMap<AccountId, u8>,
     pub upgrading: bool,
     pub paused: bool,
 }
@@ -116,6 +122,7 @@ impl Contract {
                     (token_id, accounting)
                 })
                 .collect(),
+            token_decimals: self.token_decimals(),
             upgrading: self.is_upgrading(),
             paused: self.is_paused(),
         }
@@ -165,15 +172,49 @@ impl Contract {
             }
             storage_write(&wrapped_accounting_key(&token_id), &TokenAccounting::default());
         } else {
-            if !wrapped_token_ids.contains(&token_id) {
+            if !wrapped_token_ids.remove(&token_id) {
                 return false;
             }
             assert!(self.accounting(&token_id).is_empty(), "Withdraw and settle wrapped token before removal");
-            wrapped_token_ids.remove(&token_id);
             env::storage_remove(&wrapped_accounting_key(&token_id));
+            let mut decimals = self.token_decimals();
+            if decimals.remove(&token_id).is_some() {
+                storage_write(TOKEN_DECIMALS_KEY, &decimals);
+            }
         }
         storage_write(WRAPPED_TOKENS_KEY, &wrapped_token_ids);
         true
+    }
+
+    #[payable]
+    pub fn sync_token_decimals(&mut self, token_id: AccountId) -> PromiseOrValue<u8> {
+        assert_one_yocto();
+        assert_eq!(env::predecessor_account_id(), self.owner_id(), "Only owner may sync token decimals");
+        assert!(!self.is_upgrading(), "Wrap upgrade is pending");
+        assert!(self.is_token_configured(&token_id), "Token is not configured: {token_id}");
+        if let Some(decimals) = self.token_decimals().get(&token_id) {
+            return PromiseOrValue::Value(*decimals);
+        }
+        PromiseOrValue::Promise(
+            ext_ft_metadata::ext(token_id.clone())
+                .with_static_gas(GAS_FT_METADATA)
+                .ft_metadata()
+                .then(Self::ext(env::current_account_id()).with_static_gas(GAS_CALLBACK).on_token_decimals_synced(token_id)),
+        )
+    }
+
+    #[private]
+    pub fn on_token_decimals_synced(&mut self, token_id: AccountId, #[callback_result] metadata: Result<FungibleTokenMetadata, PromiseError>) -> u8 {
+        assert!(!self.is_upgrading(), "Wrap upgrade is pending");
+        assert!(self.is_token_configured(&token_id), "Token is not configured: {token_id}");
+        let mut decimals = self.token_decimals();
+        if let Some(decimals) = decimals.get(&token_id) {
+            return *decimals;
+        }
+        let metadata = metadata.unwrap_or_else(|_| panic!("Failed to read FT metadata for {token_id}"));
+        decimals.insert(token_id, metadata.decimals);
+        storage_write(TOKEN_DECIMALS_KEY, &decimals);
+        metadata.decimals
     }
 
     // Call through the configured token's ft_transfer_call. A deposit funds
@@ -203,36 +244,45 @@ impl Contract {
             FtMessage::Wrap { .. } => panic!("Wrap requires the underlying token as input"),
             FtMessage::Unwrap => panic!("Unwrap requires a wrapped token as input"),
         };
+        let decimals = self.token_decimals();
+        let input_decimals = *decimals.get(&input_token_id).unwrap_or_else(|| panic!("Token decimals are not synced: {input_token_id}"));
+        let output_decimals = *decimals.get(&output_token_id).unwrap_or_else(|| panic!("Token decimals are not synced: {output_token_id}"));
+        let output_amount = U128(convert_amount(amount.0, input_decimals, output_decimals));
         let mut output = self.accounting(&output_token_id);
-        assert!(output.available >= amount.0, "Insufficient output token liquidity");
+        assert!(output.available >= output_amount.0, "Insufficient output token liquidity");
 
         input.pending_in += amount.0;
-        output.reserve_out(amount.0);
+        output.reserve_out(output_amount.0);
         self.write_accounting(&input_token_id, &input);
         self.write_accounting(&output_token_id, &output);
         PromiseOrValue::Promise(
             ext_ft_core::ext(output_token_id.clone())
                 .with_attached_deposit(NearToken::from_yoctonear(1))
                 .with_static_gas(GAS_FT_TRANSFER)
-                .ft_transfer(sender_id, amount, None)
-                .then(Self::ext(env::current_account_id()).with_static_gas(GAS_CALLBACK).on_swap_complete(input_token_id, output_token_id, amount)),
+                .ft_transfer(sender_id, output_amount, None)
+                .then(Self::ext(env::current_account_id()).with_static_gas(GAS_CALLBACK).on_swap_complete(
+                    input_token_id,
+                    output_token_id,
+                    amount,
+                    output_amount,
+                )),
         )
     }
 
     #[private]
-    pub fn on_swap_complete(&mut self, input_token_id: AccountId, output_token_id: AccountId, amount: U128) -> U128 {
+    pub fn on_swap_complete(&mut self, input_token_id: AccountId, output_token_id: AccountId, input_amount: U128, output_amount: U128) -> U128 {
         let input_key = self.accounting_key(&input_token_id);
         let output_key = self.accounting_key(&output_token_id);
         let mut input: TokenAccounting = storage_read(&input_key);
         let mut output: TokenAccounting = storage_read(&output_key);
-        input.pending_in -= amount.0;
-        output.pending_out -= amount.0;
+        input.pending_in -= input_amount.0;
+        output.pending_out -= output_amount.0;
         let unused = if is_promise_success() {
-            input.available += amount.0;
+            input.available += input_amount.0;
             U128(0)
         } else {
-            output.available += amount.0;
-            amount
+            output.available += output_amount.0;
+            input_amount
         };
         storage_write(&input_key, &input);
         storage_write(&output_key, &output);
@@ -293,6 +343,14 @@ impl Contract {
         storage_read(WRAPPED_TOKENS_KEY)
     }
 
+    fn is_token_configured(&self, token_id: &AccountId) -> bool {
+        token_id == &self.underlying_token_id() || self.wrapped_token_ids().contains(token_id)
+    }
+
+    fn token_decimals(&self) -> BTreeMap<AccountId, u8> {
+        storage_read_optional(TOKEN_DECIMALS_KEY).unwrap_or_default()
+    }
+
     fn accounting(&self, token_id: &AccountId) -> TokenAccounting {
         if token_id == &self.underlying_token_id() {
             storage_read(UNDERLYING_ACCOUNTING_KEY)
@@ -330,13 +388,26 @@ impl Contract {
     }
 }
 
+fn convert_amount(amount: u128, input_decimals: u8, output_decimals: u8) -> u128 {
+    let factor = 10u128.checked_pow(u32::from(input_decimals.abs_diff(output_decimals))).expect("Token decimal difference exceeds 38");
+    if output_decimals >= input_decimals {
+        amount.checked_mul(factor).expect("Converted amount exceeds u128")
+    } else {
+        assert_eq!(amount % factor, 0, "Input amount must be a multiple of {factor} for this exchange");
+        amount / factor
+    }
+}
+
 fn wrapped_accounting_key(token_id: &AccountId) -> Vec<u8> {
     [WRAPPED_ACCOUNTING_PREFIX, token_id.as_bytes()].concat()
 }
 
 fn storage_read<T: BorshDeserialize>(key: &[u8]) -> T {
-    let bytes = env::storage_read(key).unwrap_or_else(|| env::panic_str("Wrap state is missing"));
-    T::try_from_slice(&bytes).unwrap_or_else(|_| env::panic_str("Wrap state is invalid"))
+    storage_read_optional(key).unwrap_or_else(|| env::panic_str("Wrap state is missing"))
+}
+
+fn storage_read_optional<T: BorshDeserialize>(key: &[u8]) -> Option<T> {
+    env::storage_read(key).map(|bytes| T::try_from_slice(&bytes).unwrap_or_else(|_| env::panic_str("Wrap state is invalid")))
 }
 
 fn storage_write<T: BorshSerialize>(key: &[u8], value: &T) {
