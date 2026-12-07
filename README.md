@@ -78,12 +78,12 @@ attach 1 yoctoNEAR to the FT contract's `ft_transfer_call`.
 
 To exchange underlying for a wrapped token, the user calls the underlying
 token's `ft_transfer_call` with `receiver_id` set to the wrap account and
-`msg: "{\"type\":\"wrap\",\"wrapped_token_id\":\"wrapped-a.near\"}"`.
+`msg: "{\"type\":\"wrap\",\"wrapped_token_id\":\"wrapped-a.near\",\"min_amount_out\":\"100\"}"`.
 To exchange any wrapped token back to underlying, call that wrapped token's
-`ft_transfer_call` with `msg: "{\"type\":\"unwrap\"}"`. Direct wrapped-to-wrapped
-swaps are not supported. The contract sends the same token quantity to
-`sender_id` after adjusting for the output token's decimals. Swaps require both
-precisions to be synced and an exact output amount. For example, with 18 input
+`ft_transfer_call` with `msg: "{\"type\":\"unwrap\",\"min_amount_out\":\"100\"}"`. Direct wrapped-to-wrapped
+swaps are not supported. The contract sends the net output to `sender_id` at
+a 1:1 rate before fees, adjusted for the output token's decimals. Swaps require
+both precisions to be synced and an exactly convertible input. With 18 input
 decimals and 6 output decimals, the input must be a multiple of `10^12` raw
 units. Unsupported tokens, invalid messages or targets, and insufficient
 output liquidity also fail `ft_on_transfer` with a reason in that receipt. The input
@@ -94,6 +94,31 @@ returns the full input amount for the same refund path. The final
 the inner receipt to see the rejection reason. The incoming amount
 is never available for withdrawal until the outgoing transfer succeeds.
 
+The owner can call `set_fee_schedule` with exactly 1 yoctoNEAR to set up to
+16 tiers. The first tier whose inclusive `up_to` bound covers the gross
+underlying amount sets the rate for the entire swap. List the bounds in
+increasing order as raw underlying amounts and end with `null` for the
+unbounded tier. Rates are integers from 0 to 9,999 basis points. For an
+underlying token with 6 decimals, this sets the 100, 10,000, and 100,000 thresholds.
+
+```json
+{"tiers":[{"up_to":"100000000","bps":1},{"up_to":"10000000000","bps":2},{"up_to":"100000000000","bps":3},{"up_to":null,"bps":5}]}
+```
+
+The default schedule is empty. Pass `{"tiers":[]}` to disable fees. Fees
+are collected in the underlying token. A positive rate charges at least
+one underlying raw unit for unwrap. For wrap, the minimum is the smallest
+underlying amount that converts exactly to the wrapped token. Fees above
+the minimum round down to the same unit. A swap whose fee would consume
+the full amount is rejected and refunded. Unwrap requires enough
+underlying liquidity to cover the gross output.
+
+Call `quote_swap` with `input_token_id`, `output_token_id`, and raw-unit
+`amount` to obtain `amount_out`, `fee_amount`, and `fee_token_id`.
+Wrap and unwrap messages require a positive `min_amount_out`. Pass the
+minimum net output as a decimal string in the output token's smallest unit.
+A swap below that minimum is rejected and refunded.
+
 The owner or an operator calls `withdraw` with exactly 1 yoctoNEAR:
 
 ```json
@@ -101,8 +126,11 @@ The owner or an operator calls `withdraw` with exactly 1 yoctoNEAR:
 ```
 
 Only settled, available liquidity can be withdrawn. A failed FT transfer
-restores that liquidity. The owner can add or remove operators by calling
-`set_operator` with `{"operator_id":"operator.near","enabled":true}` or
+restores that liquidity. The owner can withdraw settled underlying fees
+from `get_state().fee_accounting.available` by calling `withdraw_fees` with
+`receiver_id`, a raw-unit `amount`, and exactly 1 yoctoNEAR.
+The owner can add or remove operators by calling `set_operator` with
+`{"operator_id":"operator.near","enabled":true}` or
 `{"operator_id":"operator.near","enabled":false}` and exactly 1 yoctoNEAR.
 The owner manages wrapped tokens with `set_wrapped_token` and exactly 1
 yoctoNEAR, for example `{"token_id":"wrapped-c.near","enabled":true}`.

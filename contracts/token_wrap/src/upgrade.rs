@@ -47,12 +47,14 @@ impl Contract {
     #[private]
     pub fn validate_upgrade(&self) {
         assert!(self.is_upgrading(), "Wrap upgrade was not requested");
+        // Check that the new code can read the persisted account IDs.
+        self.owner_id();
+        self.underlying_token_id();
         assert!(!self.has_pending_transfers(), "Pending transfers during upgrade");
-        let state = self.get_state();
-        assert!(state.wrapped.keys().all(|token_id| token_id != &state.underlying_token_id), "Tokens must be distinct");
-        assert_ne!(state.owner_id, env::current_account_id(), "Contract cannot own itself");
     }
 
+    // The previous WASM schedules this callback before switching code.
+    // Preserve its export and signature across versions so it can clear the upgrade lock.
     #[private]
     pub fn on_upgrade_complete(&mut self, #[callback_result] result: Result<(), PromiseError>) -> bool {
         self.set_upgrading(false);

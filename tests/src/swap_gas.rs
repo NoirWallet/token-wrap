@@ -27,9 +27,9 @@ async fn wrap_once(user: &Account, underlying: &Contract, wrap_id: &AccountId, w
         .call(underlying.id(), "ft_transfer_call")
         .args_json(json!({
             "receiver_id": wrap_id,
-            "amount": "10",
+            "amount": "100",
             "memo": null,
-            "msg": json!({ "type": "wrap", "wrapped_token_id": wrapped_id }).to_string(),
+            "msg": json!({ "type": "wrap", "wrapped_token_id": wrapped_id, "min_amount_out": "9" }).to_string(),
         }))
         .deposit(NearToken::from_yoctonear(1))
         .max_gas()
@@ -41,7 +41,7 @@ async fn wrap_once(user: &Account, underlying: &Contract, wrap_id: &AccountId, w
     let callback_gas = wrap_receipts[1].gas_burnt.as_gas();
     assert!(callback_gas < CALLBACK_GAS.as_gas(), "Settlement used {callback_gas} gas");
     let used: U128 = result.into_result()?.json()?;
-    assert_eq!(used.0, 10, "Input token was refunded after output was sent");
+    assert_eq!(used.0, 100, "Input token was refunded after output was sent");
     Ok(callback_gas)
 }
 
@@ -150,8 +150,14 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
             .json()?;
         assert_eq!(synced, decimals);
     }
+    root.call(&wrap_id, "set_fee_schedule")
+        .args_json(json!({ "tiers": [{ "up_to": null, "bps": 1 }] }))
+        .deposit(NearToken::from_yoctonear(1))
+        .transact()
+        .await?
+        .into_result()?;
     root.call(underlying.id(), "ft_transfer")
-        .args_json(json!({ "receiver_id": user.id(), "amount": "20", "memo": null }))
+        .args_json(json!({ "receiver_id": user.id(), "amount": "200", "memo": null }))
         .deposit(NearToken::from_yoctonear(1))
         .transact()
         .await?
@@ -180,23 +186,34 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
     assert!(large_set_gas < Gas::from_tgas(20).as_gas(), "Large-set callback used {large_set_gas} gas");
     assert!(large_set_gas <= small_set_gas + Gas::from_tgas(2).as_gas(), "Callback grew from {small_set_gas} to {large_set_gas} gas");
     assert_eq!(balance(&underlying, user.id()).await?, 0);
-    assert_eq!(balance(&wrapped, user.id()).await?, 2);
-    assert_eq!(balance(&underlying, &wrap_id).await?, 20);
-    assert_eq!(balance(&wrapped, &wrap_id).await?, 98);
+    assert_eq!(balance(&wrapped, user.id()).await?, 18);
+    assert_eq!(balance(&underlying, &wrap_id).await?, 200);
+    assert_eq!(balance(&wrapped, &wrap_id).await?, 82);
     eprintln!("on_swap_complete gas: one wrapped token {small_set_gas}, {} wrapped tokens {large_set_gas}", wrapped_ids.len());
 
     let result = user
         .call(wrapped.id(), "ft_transfer_call")
-        .args_json(json!({ "receiver_id": wrap_id, "amount": "1", "memo": null, "msg": r#"{"type":"unwrap"}"# }))
+        .args_json(json!({ "receiver_id": wrap_id, "amount": "1", "memo": null, "msg": r#"{"type":"unwrap","min_amount_out":"9"}"# }))
         .deposit(NearToken::from_yoctonear(1))
         .max_gas()
         .transact()
         .await?;
     assert!(result.receipt_failures().is_empty(), "Unwrap receipts failed: {result:?}");
     assert_eq!(result.into_result()?.json::<U128>()?.0, 1);
-    assert_eq!(balance(&underlying, user.id()).await?, 10);
-    assert_eq!(balance(&wrapped, user.id()).await?, 1);
-    assert_eq!(balance(&underlying, &wrap_id).await?, 10);
-    assert_eq!(balance(&wrapped, &wrap_id).await?, 99);
+    assert_eq!(balance(&underlying, user.id()).await?, 9);
+    assert_eq!(balance(&wrapped, user.id()).await?, 17);
+    assert_eq!(balance(&wrapped, &wrap_id).await?, 83);
+    let withdrawn: bool = root
+        .call(&wrap_id, "withdraw_fees")
+        .args_json(json!({ "receiver_id": root.id(), "amount": "21" }))
+        .deposit(NearToken::from_yoctonear(1))
+        .max_gas()
+        .transact()
+        .await?
+        .into_result()?
+        .json()?;
+    assert!(withdrawn);
+    assert_eq!(balance(&underlying, root.id()).await?, 821);
+    assert_eq!(balance(&underlying, &wrap_id).await?, 170);
     Ok(())
 }

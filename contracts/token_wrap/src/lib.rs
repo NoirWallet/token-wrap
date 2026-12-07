@@ -26,7 +26,10 @@ const UPGRADING_KEY: &[u8] = b"upgrading";
 const PAUSED_KEY: &[u8] = b"paused";
 const OPERATORS_KEY: &[u8] = b"operators";
 
+mod fees;
 mod upgrade;
+
+pub use fees::FeeTier;
 
 #[ext_contract(ext_factory)]
 #[allow(dead_code)]
@@ -38,8 +41,8 @@ trait Factory {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum FtMessage {
     Deposit,
-    Wrap { wrapped_token_id: AccountId },
-    Unwrap,
+    Wrap { wrapped_token_id: AccountId, min_amount_out: U128 },
+    Unwrap { min_amount_out: U128 },
 }
 
 #[near(serializers = [borsh, json])]
@@ -63,6 +66,13 @@ impl TokenAccounting {
         self.pending_out += amount;
     }
 
+    fn finish_out(&mut self, amount: u128, success: bool) {
+        self.pending_out -= amount;
+        if !success {
+            self.available += amount;
+        }
+    }
+
     fn is_settled(&self) -> bool {
         self.pending_in == 0 && self.pending_out == 0
     }
@@ -80,8 +90,25 @@ pub struct StateView {
     pub underlying: TokenAccounting,
     pub wrapped: BTreeMap<AccountId, TokenAccounting>,
     pub token_decimals: BTreeMap<AccountId, u8>,
+    pub fee_schedule: Vec<FeeTier>,
+    pub fee_accounting: TokenAccounting,
     pub upgrading: bool,
     pub paused: bool,
+}
+
+#[near(serializers = [json])]
+pub struct SwapQuote {
+    #[serde_as(as = "DisplayFromStr")]
+    pub amount_out: u128,
+    #[serde_as(as = "DisplayFromStr")]
+    pub fee_amount: u128,
+    pub fee_token_id: AccountId,
+}
+
+struct SwapAmounts {
+    amount_out: u128,
+    fee_amount: u128,
+    reserved_out: u128,
 }
 
 #[near(contract_state)]
@@ -123,6 +150,8 @@ impl Contract {
                 })
                 .collect(),
             token_decimals: self.token_decimals(),
+            fee_schedule: self.fee_schedule(),
+            fee_accounting: self.fee_accounting(),
             upgrading: self.is_upgrading(),
             paused: self.is_paused(),
         }
@@ -217,8 +246,20 @@ impl Contract {
         metadata.decimals
     }
 
-    // Call through the configured token's ft_transfer_call. A deposit funds
-    // shared liquidity; a swap exchanges at 1:1.
+    pub fn quote_swap(&self, input_token_id: AccountId, output_token_id: AccountId, amount: U128) -> SwapQuote {
+        assert!(amount.0 > 0, "Amount must be positive");
+        let fee_token_id = self.underlying_token_id();
+        let wrapped_tokens = self.wrapped_token_ids();
+        let input_is_underlying = input_token_id == fee_token_id;
+        assert!(
+            (input_is_underlying && wrapped_tokens.contains(&output_token_id)) || (output_token_id == fee_token_id && wrapped_tokens.contains(&input_token_id)),
+            "Swap requires a configured underlying and wrapped token pair",
+        );
+        let amounts = self.swap_amounts(&input_token_id, &output_token_id, amount.0, input_is_underlying);
+        SwapQuote { amount_out: amounts.amount_out, fee_amount: amounts.fee_amount, fee_token_id }
+    }
+
+    // Call through the configured token's ft_transfer_call.
     pub fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, msg: String) -> PromiseOrValue<U128> {
         assert!(!self.is_upgrading(), "Wrap upgrade is pending");
         assert!(!self.is_paused(), "Wrap is paused");
@@ -228,60 +269,77 @@ impl Contract {
         assert!(input_is_underlying || self.wrapped_token_ids().contains(&input_token_id), "Input token is not configured");
         let mut input = self.accounting(&input_token_id);
         assert!(amount.0 > 0, "Amount must be positive");
-        assert!(input.can_accept(amount.0), "Input token accounting overflow");
+        let accounted_amount = if input_is_underlying {
+            let fees = self.fee_accounting();
+            amount.0.checked_add(fees.available).and_then(|total| total.checked_add(fees.pending_out))
+        } else {
+            Some(amount.0)
+        };
+        assert!(accounted_amount.is_some_and(|total| input.can_accept(total)), "Input token accounting overflow");
         let message = near_sdk::serde_json::from_str::<FtMessage>(&msg).unwrap_or_else(|error| panic!("Invalid transfer message: {error}"));
-        let output_token_id = match message {
+        let (output_token_id, min_amount_out) = match message {
             FtMessage::Deposit => {
                 input.available += amount.0;
                 self.write_accounting(&input_token_id, &input);
                 return PromiseOrValue::Value(U128(0));
             }
-            FtMessage::Wrap { wrapped_token_id } if input_is_underlying => {
+            FtMessage::Wrap { wrapped_token_id, min_amount_out } if input_is_underlying => {
                 assert!(self.wrapped_token_ids().contains(&wrapped_token_id), "Wrapped token is not configured");
-                wrapped_token_id
+                (wrapped_token_id, min_amount_out)
             }
-            FtMessage::Unwrap if !input_is_underlying => underlying_token_id,
+            FtMessage::Unwrap { min_amount_out } if !input_is_underlying => (underlying_token_id, min_amount_out),
             FtMessage::Wrap { .. } => panic!("Wrap requires the underlying token as input"),
-            FtMessage::Unwrap => panic!("Unwrap requires a wrapped token as input"),
+            FtMessage::Unwrap { .. } => panic!("Unwrap requires a wrapped token as input"),
         };
-        let decimals = self.token_decimals();
-        let input_decimals = *decimals.get(&input_token_id).unwrap_or_else(|| panic!("Token decimals are not synced: {input_token_id}"));
-        let output_decimals = *decimals.get(&output_token_id).unwrap_or_else(|| panic!("Token decimals are not synced: {output_token_id}"));
-        let output_amount = U128(convert_amount(amount.0, input_decimals, output_decimals));
+        assert!(min_amount_out.0 > 0, "min_amount_out must be positive");
+        let amounts = self.swap_amounts(&input_token_id, &output_token_id, amount.0, input_is_underlying);
+        assert!(amounts.amount_out >= min_amount_out.0, "Output amount is below min_amount_out");
         let mut output = self.accounting(&output_token_id);
-        assert!(output.available >= output_amount.0, "Insufficient output token liquidity");
+        assert!(output.available >= amounts.reserved_out, "Insufficient output token liquidity");
 
         input.pending_in += amount.0;
-        output.reserve_out(output_amount.0);
+        output.reserve_out(amounts.reserved_out);
         self.write_accounting(&input_token_id, &input);
         self.write_accounting(&output_token_id, &output);
         PromiseOrValue::Promise(
             ext_ft_core::ext(output_token_id.clone())
                 .with_attached_deposit(NearToken::from_yoctonear(1))
                 .with_static_gas(GAS_FT_TRANSFER)
-                .ft_transfer(sender_id, output_amount, None)
+                .ft_transfer(sender_id, U128(amounts.amount_out), None)
                 .then(Self::ext(env::current_account_id()).with_static_gas(GAS_CALLBACK).on_swap_complete(
                     input_token_id,
                     output_token_id,
                     amount,
-                    output_amount,
+                    U128(amounts.reserved_out),
+                    U128(amounts.fee_amount),
                 )),
         )
     }
 
     #[private]
-    pub fn on_swap_complete(&mut self, input_token_id: AccountId, output_token_id: AccountId, input_amount: U128, output_amount: U128) -> U128 {
+    pub fn on_swap_complete(
+        &mut self,
+        input_token_id: AccountId,
+        output_token_id: AccountId,
+        input_amount: U128,
+        reserved_out: U128,
+        fee_amount: U128,
+    ) -> U128 {
         let input_key = self.accounting_key(&input_token_id);
         let output_key = self.accounting_key(&output_token_id);
         let mut input: TokenAccounting = storage_read(&input_key);
         let mut output: TokenAccounting = storage_read(&output_key);
         input.pending_in -= input_amount.0;
-        output.pending_out -= output_amount.0;
-        let unused = if is_promise_success() {
-            input.available += input_amount.0;
+        let success = is_promise_success();
+        output.finish_out(reserved_out.0, success);
+        let unused = if success {
+            let input_fee = if input_key == UNDERLYING_ACCOUNTING_KEY { fee_amount.0 } else { 0 };
+            input.available += input_amount.0 - input_fee;
+            if fee_amount.0 > 0 {
+                self.credit_fee(fee_amount.0);
+            }
             U128(0)
         } else {
-            output.available += output_amount.0;
             input_amount
         };
         storage_write(&input_key, &input);
@@ -311,11 +369,8 @@ impl Contract {
     pub fn on_withdraw_complete(&mut self, token_id: AccountId, amount: U128) -> bool {
         let key = self.accounting_key(&token_id);
         let mut accounting: TokenAccounting = storage_read(&key);
-        accounting.pending_out -= amount.0;
         let success = is_promise_success();
-        if !success {
-            accounting.available += amount.0;
-        }
+        accounting.finish_out(amount.0, success);
         storage_write(&key, &accounting);
         success
     }
@@ -384,18 +439,24 @@ impl Contract {
     }
 
     fn has_pending_transfers(&self) -> bool {
-        !self.accounting(&self.underlying_token_id()).is_settled() || self.wrapped_token_ids().iter().any(|token_id| !self.accounting(token_id).is_settled())
+        !self.fee_accounting().is_settled()
+            || !storage_read::<TokenAccounting>(UNDERLYING_ACCOUNTING_KEY).is_settled()
+            || self.wrapped_token_ids().iter().any(|token_id| !storage_read::<TokenAccounting>(&wrapped_accounting_key(token_id)).is_settled())
     }
 }
 
 fn convert_amount(amount: u128, input_decimals: u8, output_decimals: u8) -> u128 {
-    let factor = 10u128.checked_pow(u32::from(input_decimals.abs_diff(output_decimals))).expect("Token decimal difference exceeds 38");
+    let factor = decimal_factor(input_decimals.abs_diff(output_decimals));
     if output_decimals >= input_decimals {
         amount.checked_mul(factor).expect("Converted amount exceeds u128")
     } else {
         assert_eq!(amount % factor, 0, "Input amount must be a multiple of {factor} for this exchange");
         amount / factor
     }
+}
+
+fn decimal_factor(decimal_difference: u8) -> u128 {
+    10u128.checked_pow(u32::from(decimal_difference)).expect("Token decimal difference exceeds 38")
 }
 
 fn wrapped_accounting_key(token_id: &AccountId) -> Vec<u8> {
