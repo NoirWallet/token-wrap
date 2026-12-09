@@ -1,10 +1,12 @@
 use crate::*;
-use near_sdk::{PromiseError, json_types::Base58CryptoHash};
+use near_sdk::{PromiseError, json_types::Base58CryptoHash, serde_json};
 
 const GAS_GET_CODE_HASH: Gas = Gas::from_tgas(10);
 const GAS_HASH_CALLBACK: Gas = Gas::from_tgas(110);
 const GAS_VALIDATE_UPGRADE: Gas = Gas::from_tgas(30);
 const GAS_UPGRADE_CALLBACK: Gas = Gas::from_tgas(15);
+// A 32-byte Base58 hash takes at most 44 characters plus the JSON quotes.
+const MAX_CODE_HASH_RESPONSE_BYTES: usize = 64;
 
 #[near]
 impl Contract {
@@ -23,22 +25,17 @@ impl Contract {
     }
 
     #[private]
-    pub fn on_wrap_code_hash_fetched(
-        &mut self,
-        expected_code_hash: Base58CryptoHash,
-        #[callback_result] result: Result<Option<Base58CryptoHash>, PromiseError>,
-    ) -> PromiseOrValue<bool> {
-        let Ok(Some(code_hash)) = result else {
-            self.set_upgrading(false);
-            return PromiseOrValue::Value(false);
-        };
-        if code_hash != expected_code_hash {
+    pub fn on_wrap_code_hash_fetched(&mut self, expected_code_hash: Base58CryptoHash) -> PromiseOrValue<bool> {
+        let code_hash = env::promise_result_checked(0, MAX_CODE_HASH_RESPONSE_BYTES)
+            .ok()
+            .and_then(|response| serde_json::from_slice::<Option<Base58CryptoHash>>(&response).ok().flatten());
+        if code_hash != Some(expected_code_hash) {
             self.set_upgrading(false);
             return PromiseOrValue::Value(false);
         }
         PromiseOrValue::Promise(
             Promise::new(env::current_account_id())
-                .use_global_contract(code_hash)
+                .use_global_contract(expected_code_hash)
                 .function_call("validate_upgrade", b"{}".to_vec(), NearToken::from_yoctonear(0), GAS_VALIDATE_UPGRADE)
                 .then(Self::ext(env::current_account_id()).with_static_gas(GAS_UPGRADE_CALLBACK).on_upgrade_complete()),
         )

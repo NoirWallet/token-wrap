@@ -2,7 +2,9 @@ use super::*;
 use near_contract_standards::fungible_token::{FungibleToken, metadata::FT_METADATA_SPEC};
 use near_sdk::{
     PromiseResult,
+    json_types::Base58CryptoHash,
     mock::MockAction,
+    serde_json,
     test_utils::{VMContextBuilder, get_created_receipts},
     testing_env,
 };
@@ -161,8 +163,8 @@ fn pause_rejects_new_transfers_while_existing_swaps_settle() {
     context("owner.testnet", 1, vec![]);
     contract.upgrade_to_latest(code_hash()).detach();
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_paused(false))).is_err());
-    context("wrap.factory.testnet", 0, vec![]);
-    assert!(matches!(contract.on_wrap_code_hash_fetched(code_hash(), Err(PromiseError::Failed)), PromiseOrValue::Value(false)));
+    context("wrap.factory.testnet", 0, vec![PromiseResult::Failed]);
+    assert!(matches!(contract.on_wrap_code_hash_fetched(code_hash()), PromiseOrValue::Value(false)));
     assert!(contract.get_state().paused);
     context("owner.testnet", 1, vec![]);
     contract.set_paused(false);
@@ -801,7 +803,7 @@ fn owner_manages_operators_and_operator_can_withdraw() {
     assert_eq!(contract.accounting(&id("underlying.testnet")).available, 25);
 }
 
-fn code_hash() -> near_sdk::json_types::Base58CryptoHash {
+fn code_hash() -> Base58CryptoHash {
     [7; 32].into()
 }
 
@@ -852,16 +854,16 @@ fn upgrade_checks_factory_hash_and_blocks_transfers_until_completion() {
         .is_err()
     );
 
-    context("wrap.factory.testnet", 0, vec![]);
-    assert!(matches!(contract.on_wrap_code_hash_fetched(code_hash(), Ok(Some([8; 32].into()))), PromiseOrValue::Value(false)));
+    let different_hash = serde_json::to_vec(&Base58CryptoHash::from([8; 32])).unwrap();
+    context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(different_hash)]);
+    assert!(matches!(contract.on_wrap_code_hash_fetched(code_hash()), PromiseOrValue::Value(false)));
     assert!(!contract.is_upgrading());
 
     context("owner.testnet", 1, vec![]);
     contract.upgrade_to_latest(code_hash()).detach();
-    context("wrap.factory.testnet", 0, vec![]);
-    let PromiseOrValue::Promise(promise) = contract.on_wrap_code_hash_fetched(code_hash(), Ok(Some(code_hash()))) else {
-        panic!("Expected global code upgrade promise")
-    };
+    let hash_response = serde_json::to_vec(&code_hash()).unwrap();
+    context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(hash_response)]);
+    let PromiseOrValue::Promise(promise) = contract.on_wrap_code_hash_fetched(code_hash()) else { panic!("Expected global code upgrade promise") };
     promise.detach();
     assert!(get_created_receipts().iter().any(|receipt| {
         receipt.receiver_id == id("wrap.factory.testnet")
@@ -879,18 +881,27 @@ fn upgrade_checks_factory_hash_and_blocks_transfers_until_completion() {
 #[test]
 fn failed_upgrade_lookup_or_deployment_unlocks() {
     let mut contract = contract();
-    context("owner.testnet", 1, vec![]);
-    contract.upgrade_to_latest(code_hash()).detach();
-    context("wrap.factory.testnet", 0, vec![]);
-    assert!(matches!(contract.on_wrap_code_hash_fetched(code_hash(), Err(PromiseError::Failed)), PromiseOrValue::Value(false)));
-    assert!(!contract.is_upgrading());
+    let hash_response = serde_json::to_vec(&code_hash()).unwrap();
+    let mut oversized_response = hash_response.clone();
+    oversized_response.resize(128, b' ');
+    for response in [
+        PromiseResult::Failed,
+        PromiseResult::Successful(b"null".to_vec()),
+        PromiseResult::Successful(b"{}".to_vec()),
+        PromiseResult::Successful(oversized_response),
+    ] {
+        context("owner.testnet", 1, vec![]);
+        contract.upgrade_to_latest(code_hash()).detach();
+        context("wrap.factory.testnet", 0, vec![response]);
+        assert!(matches!(contract.on_wrap_code_hash_fetched(code_hash()), PromiseOrValue::Value(false)));
+        assert!(!contract.is_upgrading());
+        assert!(get_created_receipts().is_empty());
+    }
 
     context("owner.testnet", 1, vec![]);
     contract.upgrade_to_latest(code_hash()).detach();
-    context("wrap.factory.testnet", 0, vec![]);
-    let PromiseOrValue::Promise(promise) = contract.on_wrap_code_hash_fetched(code_hash(), Ok(Some(code_hash()))) else {
-        panic!("Expected global code upgrade promise")
-    };
+    context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(hash_response)]);
+    let PromiseOrValue::Promise(promise) = contract.on_wrap_code_hash_fetched(code_hash()) else { panic!("Expected global code upgrade promise") };
     promise.detach();
     assert!(!contract.on_upgrade_complete(Err(PromiseError::Failed)));
     assert!(!contract.is_upgrading());
