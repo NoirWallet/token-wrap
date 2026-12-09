@@ -145,7 +145,7 @@ impl Contract {
                 .wrapped_token_ids()
                 .into_iter()
                 .map(|token_id| {
-                    let accounting = self.accounting(&token_id);
+                    let accounting = storage_read(&wrapped_accounting_key(&token_id));
                     (token_id, accounting)
                 })
                 .collect(),
