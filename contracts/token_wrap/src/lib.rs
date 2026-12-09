@@ -256,6 +256,7 @@ impl Contract {
             "Swap requires a configured underlying and wrapped token pair",
         );
         let amounts = self.swap_amounts(&input_token_id, &output_token_id, amount.0, input_is_underlying);
+        self.swap_output_accounting(&output_token_id, amounts.reserved_out);
         SwapQuote { amount_out: amounts.amount_out, fee_amount: amounts.fee_amount, fee_token_id }
     }
 
@@ -294,8 +295,7 @@ impl Contract {
         assert!(min_amount_out.0 > 0, "min_amount_out must be positive");
         let amounts = self.swap_amounts(&input_token_id, &output_token_id, amount.0, input_is_underlying);
         assert!(amounts.amount_out >= min_amount_out.0, "Output amount is below min_amount_out");
-        let mut output = self.accounting(&output_token_id);
-        assert!(output.available >= amounts.reserved_out, "Insufficient output token liquidity");
+        let mut output = self.swap_output_accounting(&output_token_id, amounts.reserved_out);
 
         input.pending_in += amount.0;
         output.reserve_out(amounts.reserved_out);
@@ -414,6 +414,12 @@ impl Contract {
         } else {
             env::panic_str("Token is not configured")
         }
+    }
+
+    fn swap_output_accounting(&self, token_id: &AccountId, required_amount: u128) -> TokenAccounting {
+        let output = self.accounting(token_id);
+        assert!(output.available >= required_amount, "Insufficient output token liquidity");
+        output
     }
 
     fn write_accounting(&self, token_id: &AccountId, accounting: &TokenAccounting) {

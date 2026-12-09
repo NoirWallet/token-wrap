@@ -115,6 +115,8 @@ underlying liquidity to cover the gross output.
 
 Call `quote_swap` with `input_token_id`, `output_token_id`, and raw-unit
 `amount` to obtain `amount_out`, `fee_amount`, and `fee_token_id`.
+The quote fails if the current available output liquidity is insufficient.
+The swap checks liquidity again at execution.
 Wrap and unwrap messages require a positive `min_amount_out`. Pass the
 minimum net output as a decimal string in the output token's smallest unit.
 A swap below that minimum is rejected and refunded.

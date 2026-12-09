@@ -176,13 +176,16 @@ fn message(message: FtMessage) -> String {
 
 fn assert_transfer_fails(contract: &mut Contract, token: &str, amount: u128, msg: String, expected: &str) {
     context(token, 0, vec![]);
-    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    assert_panics_with(expected, || {
         let _ = contract.ft_on_transfer(id("user.testnet"), U128(amount), msg);
-    }))
-    .expect_err("Expected transfer to fail");
+    });
+    assert!(get_created_receipts().is_empty());
+}
+
+fn assert_panics_with(expected: &str, call: impl FnOnce()) {
+    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).expect_err("Expected call to fail");
     let reason = error.downcast_ref::<String>().map(String::as_str).or_else(|| error.downcast_ref::<&str>().copied()).expect("Missing error message");
     assert!(reason.contains(expected), "Expected '{expected}' in '{reason}'");
-    assert!(get_created_receipts().is_empty());
 }
 
 fn deposit(contract: &mut Contract, token: &str, amount: u128) {
@@ -242,6 +245,8 @@ fn fee_schedule_applies_the_matching_rate_to_the_full_amount() {
     let mut contract = contract();
     let underlying = id("underlying.testnet");
     let wrapped = id("wrapped.testnet");
+    let largest_quote_output = u128::MAX.div_ceil(10_000);
+    deposit(&mut contract, wrapped.as_str(), largest_quote_output);
     let quote = |contract: &Contract, amount| contract.quote_swap(underlying.clone(), wrapped.clone(), U128(amount));
     assert_eq!(quote(&contract, 25_000_000_000).fee_amount, 0);
     let schedule = || {
@@ -279,11 +284,13 @@ fn fee_schedule_applies_the_matching_rate_to_the_full_amount() {
         assert_eq!(result.amount_out, amount - fee);
     }
     contract.set_fee_schedule(vec![FeeTier { up_to: None, bps: 9_999 }]);
-    let amount_out = u128::MAX.div_ceil(10_000);
-    let fee_amount = u128::MAX - amount_out;
+    let fee_amount = u128::MAX - largest_quote_output;
     let result = quote(&contract, u128::MAX);
     assert_eq!(result.fee_amount, fee_amount);
-    assert_eq!(to_value(result).unwrap(), json!({"amount_out": amount_out.to_string(), "fee_amount": fee_amount.to_string(), "fee_token_id": underlying}),);
+    assert_eq!(
+        to_value(result).unwrap(),
+        json!({"amount_out": largest_quote_output.to_string(), "fee_amount": fee_amount.to_string(), "fee_token_id": underlying}),
+    );
     assert_transfer_fails(&mut contract, wrapped.as_str(), 1, message(FtMessage::Unwrap { min_amount_out: U128(1) }), "Amount must exceed the fee");
     context("owner.testnet", 1, vec![]);
     contract.set_fee_schedule(vec![FeeTier { up_to: Some(1), bps: 0 }, FeeTier { up_to: None, bps: 1 }]);
@@ -307,8 +314,6 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
 
     let minimum_wrap = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(20));
     assert_eq!((minimum_wrap.amount_out, minimum_wrap.fee_amount), (1, 10));
-    let minimum_unwrap = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(1));
-    assert_eq!((minimum_unwrap.amount_out, minimum_unwrap.fee_amount), (9, 1));
     let msg = message(FtMessage::Wrap { wrapped_token_id: wrapped.clone(), min_amount_out: U128(1) });
     assert_transfer_fails(&mut contract, underlying.as_str(), 10, msg, "Amount must exceed the fee");
 
@@ -317,6 +322,9 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
     let msg = message(FtMessage::Wrap { wrapped_token_id: wrapped.clone(), min_amount_out: U128(3_123) });
     assert_transfer_fails(&mut contract, underlying.as_str(), 31_230, msg, "Output amount is below min_amount_out");
     swap_amounts(&mut contract, underlying.as_str(), wrapped.as_str(), 31_230, 3_122);
+    assert_panics_with("Insufficient output token liquidity", || {
+        contract.quote_swap(underlying.clone(), wrapped.clone(), U128(31_230));
+    });
     assert_eq!(contract.get_state().fee_accounting.available, 0);
     context("owner.testnet", 1, vec![]);
     contract.set_fee_schedule(vec![]);
@@ -328,8 +336,11 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
 
     context("owner.testnet", 1, vec![]);
     contract.set_fee_schedule(vec![FeeTier { up_to: None, bps: 5 }]);
-    let unwrap_quote = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(3_123));
-    assert_eq!((unwrap_quote.amount_out, unwrap_quote.fee_amount), (31_215, 15));
+    let minimum_unwrap = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(1));
+    assert_eq!((minimum_unwrap.amount_out, minimum_unwrap.fee_amount), (9, 1));
+    assert_panics_with("Insufficient output token liquidity", || {
+        contract.quote_swap(wrapped.clone(), underlying.clone(), U128(3_123));
+    });
     assert_transfer_fails(
         &mut contract,
         wrapped.as_str(),
@@ -338,6 +349,8 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
         "Insufficient output token liquidity",
     );
     deposit(&mut contract, underlying.as_str(), 10);
+    let unwrap_quote = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(3_123));
+    assert_eq!((unwrap_quote.amount_out, unwrap_quote.fee_amount), (31_215, 15));
     swap_amounts(&mut contract, wrapped.as_str(), underlying.as_str(), 3_123, 31_215);
     assert_eq!(contract.get_state().underlying.pending_out, 31_230);
     context("wrap.factory.testnet", 0, vec![PromiseResult::Failed]);
