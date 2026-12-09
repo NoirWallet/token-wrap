@@ -205,7 +205,7 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
     assert_eq!(balance(&wrapped, &wrap_id).await?, 83);
     let withdrawn: bool = root
         .call(&wrap_id, "withdraw_fees")
-        .args_json(json!({ "receiver_id": root.id(), "amount": "21" }))
+        .args_json(json!({ "receiver_id": root.id(), "amount": "3" }))
         .deposit(NearToken::from_yoctonear(1))
         .max_gas()
         .transact()
@@ -213,7 +213,7 @@ async fn long_token_ids_and_large_wrapped_set_leave_callback_gas_margin() -> Res
         .into_result()?
         .json()?;
     assert!(withdrawn);
-    assert_eq!(balance(&underlying, root.id()).await?, 821);
-    assert_eq!(balance(&underlying, &wrap_id).await?, 170);
+    assert_eq!(balance(&underlying, root.id()).await?, 803);
+    assert_eq!(balance(&underlying, &wrap_id).await?, 188);
     Ok(())
 }

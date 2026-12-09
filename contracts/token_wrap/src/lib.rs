@@ -27,9 +27,11 @@ const PAUSED_KEY: &[u8] = b"paused";
 const OPERATORS_KEY: &[u8] = b"operators";
 
 mod fees;
+mod ratios;
 mod upgrade;
 
 pub use fees::FeeTier;
+pub use ratios::SwapRatio;
 
 #[ext_contract(ext_factory)]
 #[allow(dead_code)]
@@ -90,6 +92,7 @@ pub struct StateView {
     pub underlying: TokenAccounting,
     pub wrapped: BTreeMap<AccountId, TokenAccounting>,
     pub token_decimals: BTreeMap<AccountId, u8>,
+    pub swap_ratios: BTreeMap<AccountId, SwapRatio>,
     pub fee_schedule: Vec<FeeTier>,
     pub fee_accounting: TokenAccounting,
     pub upgrading: bool,
@@ -136,13 +139,14 @@ impl Contract {
     }
 
     pub fn get_state(&self) -> StateView {
+        let wrapped_token_ids = self.wrapped_token_ids();
+        let swap_ratios = wrapped_token_ids.iter().map(|token_id| (token_id.clone(), self.swap_ratio(token_id))).collect();
         StateView {
             owner_id: self.owner_id(),
             operators: self.operators().into_iter().collect(),
             underlying_token_id: self.underlying_token_id(),
             underlying: self.accounting(&self.underlying_token_id()),
-            wrapped: self
-                .wrapped_token_ids()
+            wrapped: wrapped_token_ids
                 .into_iter()
                 .map(|token_id| {
                     let accounting = storage_read(&wrapped_accounting_key(&token_id));
@@ -150,6 +154,7 @@ impl Contract {
                 })
                 .collect(),
             token_decimals: self.token_decimals(),
+            swap_ratios,
             fee_schedule: self.fee_schedule(),
             fee_accounting: self.fee_accounting(),
             upgrading: self.is_upgrading(),
@@ -207,6 +212,7 @@ impl Contract {
             }
             assert!(self.accounting(&token_id).is_empty(), "Withdraw and settle wrapped token before removal");
             env::storage_remove(&wrapped_accounting_key(&token_id));
+            env::storage_remove(&ratios::swap_ratio_key(&token_id));
             let mut decimals = self.token_decimals();
             if decimals.remove(&token_id).is_some() {
                 storage_write(TOKEN_DECIMALS_KEY, &decimals);
@@ -450,20 +456,6 @@ impl Contract {
             || !storage_read::<TokenAccounting>(UNDERLYING_ACCOUNTING_KEY).is_settled()
             || self.wrapped_token_ids().iter().any(|token_id| !storage_read::<TokenAccounting>(&wrapped_accounting_key(token_id)).is_settled())
     }
-}
-
-fn convert_amount(amount: u128, input_decimals: u8, output_decimals: u8) -> u128 {
-    let factor = decimal_factor(input_decimals.abs_diff(output_decimals));
-    if output_decimals >= input_decimals {
-        amount.checked_mul(factor).expect("Converted amount exceeds u128")
-    } else {
-        assert_eq!(amount % factor, 0, "Input amount must be a multiple of {factor} for this exchange");
-        amount / factor
-    }
-}
-
-fn decimal_factor(decimal_difference: u8) -> u128 {
-    10u128.checked_pow(u32::from(decimal_difference)).expect("Token decimal difference exceeds 38")
 }
 
 fn wrapped_accounting_key(token_id: &AccountId) -> Vec<u8> {

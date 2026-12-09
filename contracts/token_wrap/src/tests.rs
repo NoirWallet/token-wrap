@@ -57,6 +57,7 @@ fn factory_can_initialize_for_a_distinct_owner() {
     assert_eq!(state["underlying"]["available"], "0");
     assert_eq!(state["wrapped"]["wrapped.testnet"]["available"], "0");
     assert_eq!(state["wrapped"]["wrapped2.testnet"]["available"], "0");
+    assert_eq!(state["swap_ratios"]["wrapped.testnet"], serde_json::json!({"underlying_units": "1", "wrapped_units": "1"}));
     assert_eq!(state["paused"], false);
 }
 
@@ -305,7 +306,7 @@ fn fee_schedule_applies_the_matching_rate_to_the_full_amount() {
 }
 
 #[test]
-fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() {
+fn fees_settle_in_underlying_with_rounded_output_and_full_refund_on_failure() {
     let mut contract = contract();
     let underlying = id("underlying.testnet");
     let wrapped = id("wrapped.testnet");
@@ -314,27 +315,27 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
     contract.set_fee_schedule(vec![FeeTier { up_to: None, bps: 5 }]);
     deposit(&mut contract, wrapped.as_str(), 3_122);
 
-    let minimum_wrap = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(20));
-    assert_eq!((minimum_wrap.amount_out, minimum_wrap.fee_amount), (1, 10));
+    let minimum_wrap = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(11));
+    assert_eq!((minimum_wrap.amount_out, minimum_wrap.fee_amount), (1, 1));
     let msg = message(FtMessage::Wrap { wrapped_token_id: wrapped.clone(), min_amount_out: U128(1) });
-    assert_transfer_fails(&mut contract, underlying.as_str(), 10, msg, "Amount must exceed the fee");
+    assert_transfer_fails(&mut contract, underlying.as_str(), 10, msg, "Converted amount must be positive");
 
-    let wrap_quote = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(31_230));
-    assert_eq!((wrap_quote.amount_out, wrap_quote.fee_amount), (3_122, 10));
+    let wrap_quote = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(31_236));
+    assert_eq!((wrap_quote.amount_out, wrap_quote.fee_amount), (3_122, 15));
     let msg = message(FtMessage::Wrap { wrapped_token_id: wrapped.clone(), min_amount_out: U128(3_123) });
-    assert_transfer_fails(&mut contract, underlying.as_str(), 31_230, msg, "Output amount is below min_amount_out");
-    swap_amounts(&mut contract, underlying.as_str(), wrapped.as_str(), 31_230, 3_122);
+    assert_transfer_fails(&mut contract, underlying.as_str(), 31_236, msg, "Output amount is below min_amount_out");
+    swap_amounts(&mut contract, underlying.as_str(), wrapped.as_str(), 31_236, 3_122);
     assert_panics_with("Insufficient output token liquidity", || {
-        contract.quote_swap(underlying.clone(), wrapped.clone(), U128(31_230));
+        contract.quote_swap(underlying.clone(), wrapped.clone(), U128(31_236));
     });
     assert_eq!(contract.get_state().fee_accounting.available, 0);
     context("owner.testnet", 1, vec![]);
     contract.set_fee_schedule(vec![]);
     context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(vec![])]);
-    let unused = contract.on_swap_complete(underlying.clone(), wrapped.clone(), U128(31_230), U128(3_122), U128(10));
+    let unused = contract.on_swap_complete(underlying.clone(), wrapped.clone(), U128(31_236), U128(3_122), U128(15));
     assert_eq!(unused.0, 0);
     let state = contract.get_state();
-    assert_eq!((state.underlying.available, state.fee_accounting.available), (31_220, 10));
+    assert_eq!((state.underlying.available, state.fee_accounting.available), (31_221, 15));
 
     context("owner.testnet", 1, vec![]);
     contract.set_fee_schedule(vec![FeeTier { up_to: None, bps: 5 }]);
@@ -350,7 +351,7 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
         message(FtMessage::Unwrap { min_amount_out: U128(31_215) }),
         "Insufficient output token liquidity",
     );
-    deposit(&mut contract, underlying.as_str(), 10);
+    deposit(&mut contract, underlying.as_str(), 9);
     let unwrap_quote = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(3_123));
     assert_eq!((unwrap_quote.amount_out, unwrap_quote.fee_amount), (31_215, 15));
     swap_amounts(&mut contract, wrapped.as_str(), underlying.as_str(), 3_123, 31_215);
@@ -359,7 +360,7 @@ fn fees_settle_in_underlying_with_exact_conversion_and_full_refund_on_failure() 
     let unused = contract.on_swap_complete(wrapped.clone(), underlying, U128(3_123), U128(31_230), U128(15));
     assert_eq!(unused.0, 3_123);
     let state = contract.get_state();
-    assert_eq!((state.underlying.available, state.fee_accounting.available, state.wrapped[&wrapped].available), (31_230, 10, 0));
+    assert_eq!((state.underlying.available, state.fee_accounting.available, state.wrapped[&wrapped].available), (31_230, 15, 0));
     assert!(!contract.has_pending_transfers());
 }
 
@@ -444,6 +445,81 @@ fn multiple_wrapped_tokens_share_underlying_but_keep_separate_balances() {
 }
 
 #[test]
+fn configured_pairs_quote_and_settle_at_independent_ratios() {
+    let mut contract = contract_with_two_wrapped_tokens();
+    let underlying = id("underlying.testnet");
+    let wrapped = id("wrapped.testnet");
+    let other = id("wrapped2.testnet");
+    context("owner.testnet", 1, vec![]);
+    contract.set_swap_ratio(wrapped.clone(), U128(100), U128(75));
+    contract.set_swap_ratio(other.clone(), U128(2), U128(3));
+    contract.set_fee_schedule(vec![FeeTier { up_to: None, bps: 1 }]);
+    deposit(&mut contract, underlying.as_str(), 500);
+    deposit(&mut contract, wrapped.as_str(), 200);
+    deposit(&mut contract, other.as_str(), 200);
+
+    let wrap = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(104));
+    assert_eq!((wrap.amount_out, wrap.fee_amount, wrap.fee_token_id), (77, 1, underlying.clone()));
+    assert_eq!(contract.quote_swap(underlying.clone(), other.clone(), U128(104)).amount_out, 154);
+    swap_amounts(&mut contract, underlying.as_str(), wrapped.as_str(), 104, wrap.amount_out);
+    context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(vec![])]);
+    assert_eq!(contract.on_swap_complete(underlying.clone(), wrapped.clone(), U128(104), U128(77), U128(1)), U128(0));
+
+    let unwrap = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(76));
+    assert_eq!((unwrap.amount_out, unwrap.fee_amount, unwrap.fee_token_id), (100, 1, underlying.clone()));
+    swap_amounts(&mut contract, wrapped.as_str(), underlying.as_str(), 76, unwrap.amount_out);
+    assert_eq!(contract.get_state().underlying.pending_out, 101);
+
+    context("owner.testnet", 1, vec![]);
+    contract.set_swap_ratio(wrapped.clone(), U128(2), U128(1));
+    assert_eq!(contract.quote_swap(underlying.clone(), wrapped.clone(), U128(104)).amount_out, 51);
+    assert_transfer_fails(
+        &mut contract,
+        underlying.as_str(),
+        104,
+        message(FtMessage::Wrap { wrapped_token_id: wrapped.clone(), min_amount_out: U128(wrap.amount_out) }),
+        "Output amount is below min_amount_out",
+    );
+    assert_eq!(contract.quote_swap(underlying.clone(), other.clone(), U128(104)).amount_out, 154);
+    context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(vec![])]);
+    assert_eq!(contract.on_swap_complete(wrapped.clone(), underlying, U128(76), U128(101), U128(1)), U128(0));
+    let state = contract.get_state();
+    assert_eq!((state.underlying.available, state.wrapped[&wrapped].available, state.fee_accounting.available), (502, 199, 2));
+    assert!(!contract.has_pending_transfers());
+}
+
+#[test]
+fn default_and_configured_ratios_apply_decimals_and_round_down_once() {
+    let mut contract = contract();
+    let underlying = id("underlying.testnet");
+    let wrapped = id("wrapped.testnet");
+    storage_write(TOKEN_DECIMALS_KEY, &BTreeMap::from([(underlying.clone(), 7u8), (wrapped.clone(), 6u8)]));
+    context("owner.testnet", 1, vec![]);
+    contract.set_fee_schedule(vec![FeeTier { up_to: None, bps: 1 }]);
+    deposit(&mut contract, wrapped.as_str(), 100);
+    deposit(&mut contract, underlying.as_str(), 100);
+
+    let default_quote = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(22));
+    assert_eq!((default_quote.amount_out, default_quote.fee_amount), (2, 1));
+    context("owner.testnet", 1, vec![]);
+    contract.set_swap_ratio(wrapped.clone(), U128(1), U128(1));
+    let explicit_quote = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(22));
+    assert_eq!((explicit_quote.amount_out, explicit_quote.fee_amount), (default_quote.amount_out, default_quote.fee_amount));
+
+    contract.set_swap_ratio(wrapped.clone(), U128(u128::MAX), U128(u128::MAX - 1));
+    let wrap = contract.quote_swap(underlying.clone(), wrapped.clone(), U128(21));
+    assert_eq!((wrap.amount_out, wrap.fee_amount), (1, 1));
+    let unwrap = contract.quote_swap(wrapped.clone(), underlying.clone(), U128(2));
+    assert_eq!((unwrap.amount_out, unwrap.fee_amount), (19, 1));
+    assert_panics_with("Converted amount must be positive", || {
+        contract.quote_swap(underlying.clone(), wrapped.clone(), U128(11));
+    });
+    assert_panics_with("Converted amount exceeds u128", || {
+        contract.quote_swap(wrapped, underlying, U128(u128::MAX));
+    });
+}
+
+#[test]
 fn swaps_require_a_configured_underlying_wrapped_pair() {
     let mut contract = contract_with_two_wrapped_tokens();
     deposit(&mut contract, "wrapped2.testnet", 10);
@@ -509,16 +585,22 @@ fn owner_adds_wrapped_tokens_and_removes_only_empty_settled_tokens() {
     let token = id("wrapped2.testnet");
     context("operator.testnet", 1, vec![]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_wrapped_token(id("wrapped2.testnet"), true))).is_err());
+    assert_panics_with("Only owner may configure swap ratios", || contract.set_swap_ratio(id("wrapped.testnet"), U128(2), U128(3)));
     context("owner.testnet", 0, vec![]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_wrapped_token(id("wrapped2.testnet"), true))).is_err());
     context("owner.testnet", 1, vec![]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_wrapped_token(id("underlying.testnet"), true))).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_wrapped_token(id("wrap.factory.testnet"), true))).is_err());
+    assert_panics_with("Wrapped token is not configured", || contract.set_swap_ratio(token.clone(), U128(2), U128(3)));
     assert!(contract.set_wrapped_token(token.clone(), true));
     assert!(!contract.set_wrapped_token(token.clone(), true));
+    assert_panics_with("Swap ratio units must be positive", || contract.set_swap_ratio(token.clone(), U128(2), U128(0)));
+    contract.set_swap_ratio(token.clone(), U128(2), U128(3));
     let state = contract.get_state();
     assert!(state.wrapped.contains_key(&token));
     assert!(!state.token_decimals.contains_key(&token));
+    let ratio = &state.swap_ratios[&token];
+    assert_eq!((ratio.underlying_units, ratio.wrapped_units), (2, 3));
     context("wrap.factory.testnet", 0, vec![]);
     assert_eq!(contract.on_token_decimals_synced(token.clone(), Ok(token_metadata(8))), 8);
     deposit(&mut contract, "wrapped2.testnet", 25);
@@ -534,7 +616,13 @@ fn owner_adds_wrapped_tokens_and_removes_only_empty_settled_tokens() {
     let state = contract.get_state();
     assert!(!state.wrapped.contains_key(&token));
     assert!(!state.token_decimals.contains_key(&token));
+    assert!(!state.swap_ratios.contains_key(&token));
     assert_transfer_fails(&mut contract, "wrapped2.testnet", 10, message(FtMessage::Deposit), "Input token is not configured");
+    context("owner.testnet", 1, vec![]);
+    assert!(contract.set_wrapped_token(token.clone(), true));
+    let state = contract.get_state();
+    let ratio = &state.swap_ratios[&token];
+    assert_eq!((ratio.underlying_units, ratio.wrapped_units), (1, 1));
 }
 
 #[test]
@@ -606,7 +694,7 @@ fn standard_ft_resolver_refunds_rejected_transfer() {
 }
 
 #[test]
-fn swaps_require_both_precisions_and_exact_amounts() {
+fn swaps_require_synced_precisions_and_a_positive_representable_output() {
     let mut contract = unsynced_contract();
     let underlying = id("underlying.testnet");
     let wrapped = id("wrapped.testnet");
@@ -616,7 +704,7 @@ fn swaps_require_both_precisions_and_exact_amounts() {
     assert_transfer_fails(&mut contract, "underlying.testnet", 10, wrap(), "Token decimals are not synced: wrapped.testnet");
 
     storage_write(TOKEN_DECIMALS_KEY, &BTreeMap::from([(underlying.clone(), 7u8), (wrapped.clone(), 6u8)]));
-    assert_transfer_fails(&mut contract, "underlying.testnet", 11, wrap(), "Input amount must be a multiple of 10");
+    assert_transfer_fails(&mut contract, "underlying.testnet", 9, wrap(), "Converted amount must be positive");
     assert_transfer_fails(
         &mut contract,
         "wrapped.testnet",

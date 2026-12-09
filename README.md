@@ -2,7 +2,7 @@
 
 Two NEAR contracts: `token_wrap_factory` publishes shared global code and creates
 keyless `token_wrap` subaccounts. Each wrap exchanges one underlying NEP-141
-token against multiple wrapped NEP-141 tokens at 1:1 after decimal conversion,
+token against multiple wrapped NEP-141 tokens at owner-configured rates,
 with independent owner, token addresses, and liquidity accounting.
 
 ## Build and initialize
@@ -81,18 +81,29 @@ token's `ft_transfer_call` with `receiver_id` set to the wrap account and
 `msg: "{\"type\":\"wrap\",\"wrapped_token_id\":\"wrapped-a.near\",\"min_amount_out\":\"100\"}"`.
 To exchange any wrapped token back to underlying, call that wrapped token's
 `ft_transfer_call` with `msg: "{\"type\":\"unwrap\",\"min_amount_out\":\"100\"}"`. Direct wrapped-to-wrapped
-swaps are not supported. The contract sends the net output to `sender_id` at
-a 1:1 rate before fees, adjusted for the output token's decimals. Swaps require
-both precisions to be synced and an exactly convertible input. With 18 input
-decimals and 6 output decimals, the input must be a multiple of `10^12` raw
-units. Unsupported tokens, invalid messages or targets, and insufficient
-output liquidity also fail `ft_on_transfer` with a reason in that receipt. The input
+swaps are not supported. The contract sends the net output to `sender_id`.
+Swaps require both precisions to be synced. Unsupported tokens, invalid
+messages or targets, and insufficient output liquidity also fail
+`ft_on_transfer` with a reason in that receipt. The input
 token's standard `ft_resolve_transfer` then refunds the transfer. If the
 outgoing `ft_transfer` fails, the swap callback restores its accounting and
 returns the full input amount for the same refund path. The final
 `ft_transfer_call` result may still be successful with zero tokens used; inspect
 the inner receipt to see the rejection reason. The incoming amount
 is never available for withdrawal until the outgoing transfer succeeds.
+
+The owner calls `set_swap_ratio` with exactly 1 yoctoNEAR to set the ratio for
+a wrapped token. Pass positive integers as strings in whole-token units.
+
+```json
+{"wrapped_token_id":"wrapped-a.near","underlying_units":"100","wrapped_units":"75"}
+```
+
+This sets 100 underlying tokens per 75 wrapped tokens before fees. Unwrap uses
+the reciprocal rate. Conversion adjusts for both token precisions and rounds
+down to the output token's smallest unit. Swaps that round to zero are rejected.
+`get_state().swap_ratios` shows the effective ratio for each pair, which
+defaults to 1:1.
 
 The owner can call `set_fee_schedule` with exactly 1 yoctoNEAR to set up to
 16 tiers. The first tier whose inclusive `up_to` bound covers the gross
@@ -106,11 +117,10 @@ underlying token with 6 decimals, this sets the 100, 10,000, and 100,000 thresho
 ```
 
 The default schedule is empty. Pass `{"tiers":[]}` to disable fees. Fees
-are collected in the underlying token. A positive rate charges at least
-one underlying raw unit for unwrap. For wrap, the minimum is the smallest
-underlying amount that converts exactly to the wrapped token. Fees above
-the minimum round down to the same unit. A swap whose fee would consume
-the full amount is rejected and refunded. Unwrap requires enough
+are collected in the underlying token. Wrap deducts the fee before converting.
+Unwrap converts to the gross underlying amount before deducting the fee. A
+positive fee rate charges at least one underlying raw unit. A swap whose fee
+would consume the full amount is rejected and refunded. Unwrap requires enough
 underlying liquidity to cover the gross output.
 
 Call `quote_swap` with `input_token_id`, `output_token_id`, and raw-unit
@@ -139,7 +149,7 @@ yoctoNEAR, for example `{"token_id":"wrapped-c.near","enabled":true}`.
 After adding a wrapped token, call `sync_token_decimals` before enabling swaps
 for that pair. A wrapped token can be removed only after its tracked balance
 is withdrawn and all pending transfers have settled. Removal clears its
-stored decimals.
+stored decimals and swap ratio.
 Operators can withdraw to any receiver. The owner can call `transfer_ownership` with a
 `new_owner_id` and exactly 1 yoctoNEAR to assign a new owner. The owner can
 also call `set_paused` with `{"paused":true}` or `{"paused":false}` and exactly
@@ -171,8 +181,8 @@ for another attempt. While an upgrade is pending, incoming FT transfers fail
 and are refunded by the input token's resolver; withdrawals are rejected. The pause state remains set
 after upgrading until the owner resumes transfers. When upgrading from a version
 without decimal conversion, sync both tokens in each pair before resuming swaps.
-The upgrade preserves existing balances. For pairs with different decimals, use
-code that supports decimal conversion when upgrading or rolling back. Future wrap
+The upgrade preserves existing balances. When upgrading or rolling back, use
+code that supports decimal conversion and any swap ratios in use. Future wrap
 code must retain `validate_upgrade` and `on_upgrade_complete`. Changes to stored
 state still require an explicit migration.
 

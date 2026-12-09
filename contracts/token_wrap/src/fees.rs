@@ -88,20 +88,21 @@ impl Contract {
         let decimals = self.token_decimals();
         let input_decimals = *decimals.get(input_token_id).unwrap_or_else(|| panic!("Token decimals are not synced: {input_token_id}"));
         let output_decimals = *decimals.get(output_token_id).unwrap_or_else(|| panic!("Token decimals are not synced: {output_token_id}"));
-        let gross_underlying = if input_is_underlying { amount } else { convert_amount(amount, input_decimals, output_decimals) };
-        let mut fee_amount = calculate_fee(gross_underlying, &self.fee_schedule());
-        if input_is_underlying && input_decimals > output_decimals && fee_amount > 0 {
-            let factor = decimal_factor(input_decimals - output_decimals);
-            fee_amount = (fee_amount - fee_amount % factor).max(factor);
-        }
-        assert!(gross_underlying > fee_amount, "Amount must exceed the fee");
-        let net_underlying = gross_underlying - fee_amount;
+        let wrapped_token_id = if input_is_underlying { output_token_id } else { input_token_id };
+        let ratio = self.swap_ratio(wrapped_token_id);
+        let convert = |amount| ratio.convert(amount, input_decimals, output_decimals, input_is_underlying);
+
         if input_is_underlying {
-            let amount_out = convert_amount(net_underlying, input_decimals, output_decimals);
-            SwapAmounts { amount_out, fee_amount, reserved_out: amount_out }
-        } else {
-            SwapAmounts { amount_out: net_underlying, fee_amount, reserved_out: gross_underlying }
+            let fee_amount = calculate_fee(amount, &self.fee_schedule());
+            assert!(amount > fee_amount, "Amount must exceed the fee");
+            let amount_out = convert(amount - fee_amount);
+            return SwapAmounts { amount_out, fee_amount, reserved_out: amount_out };
         }
+
+        let gross_underlying = convert(amount);
+        let fee_amount = calculate_fee(gross_underlying, &self.fee_schedule());
+        assert!(gross_underlying > fee_amount, "Amount must exceed the fee");
+        SwapAmounts { amount_out: gross_underlying - fee_amount, fee_amount, reserved_out: gross_underlying }
     }
 }
 
