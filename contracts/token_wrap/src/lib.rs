@@ -171,6 +171,7 @@ impl Contract {
         assert_one_yocto();
         assert_eq!(env::predecessor_account_id(), self.owner_id(), "Only owner may change pause status");
         assert!(!self.is_upgrading(), "Wrap upgrade is pending");
+        assert!(self.is_paused() != paused, "Pause state is already set to {paused}");
         storage_write(PAUSED_KEY, &paused);
     }
 
