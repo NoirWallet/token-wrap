@@ -112,10 +112,8 @@ impl Contract {
         assert_ne!(owner_id, wrap_id, "Contract cannot own itself");
         assert_ne!(underlying_token_id, wrap_id, "Token cannot be the contract");
         assert!(!wrapped_token_ids.is_empty(), "At least one wrapped token is required");
-        for token_id in &wrapped_token_ids {
-            assert_ne!(underlying_token_id, *token_id, "Tokens must be distinct");
-            assert_ne!(wrap_id, *token_id, "Token cannot be the contract");
-        }
+        assert!(!wrapped_token_ids.contains(&underlying_token_id), "Tokens must be distinct");
+        assert!(!wrapped_token_ids.contains(&wrap_id), "Token cannot be the contract");
         let args = json!({
             "owner_id": owner_id,
             "operators": operators,
