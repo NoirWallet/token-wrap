@@ -374,9 +374,11 @@ impl Contract {
     pub fn withdraw(&mut self, token_id: AccountId, receiver_id: AccountId, amount: U128) -> Promise {
         assert_one_yocto();
         let caller_id = env::predecessor_account_id();
-        assert!(caller_id == self.owner_id() || self.operators().contains(&caller_id), "Only owner or operator may withdraw");
+        if caller_id != self.owner_id() {
+            assert!(self.operators().contains(&caller_id), "Only owner or operator may withdraw");
+            assert!(self.withdraw_receivers().contains(&receiver_id), "Withdrawal receiver is not allowed");
+        }
         assert!(!self.is_upgrading(), "Wrap upgrade is pending");
-        assert!(self.withdraw_receivers().contains(&receiver_id), "Withdrawal receiver is not allowed");
         assert!(amount.0 > 0, "Amount must be positive");
         let mut accounting = self.accounting(&token_id);
         assert!(accounting.available >= amount.0, "Insufficient available liquidity");

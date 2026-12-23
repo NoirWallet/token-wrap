@@ -131,14 +131,15 @@ Wrap and unwrap messages require a positive `min_amount_out`. Pass the
 minimum net output as a decimal string in the output token's smallest unit.
 A swap below that minimum is rejected and refunded.
 
-Before the first withdrawal, the owner calls `set_withdraw_receiver` with
-`{"receiver_id":"owner.near","enabled":true}` and exactly 1 yoctoNEAR.
-Set `enabled` to `false` to remove a receiver. The list in
-`get_state().withdraw_receivers` starts empty on new wraps and on wraps
-upgraded from versions without a receiver list.
+The owner can withdraw to any receiver. Operators can withdraw only to
+accounts in `get_state().withdraw_receivers`. This list starts empty on
+new wraps and wraps upgraded from versions without a receiver list.
 
-The owner or an operator can call `withdraw` with a listed receiver and
-exactly 1 yoctoNEAR.
+To approve a receiver for operators, the owner calls `set_withdraw_receiver` with
+`{"receiver_id":"owner.near","enabled":true}` and exactly 1 yoctoNEAR.
+Set `enabled` to `false` to remove a receiver.
+
+The owner or an operator calls `withdraw` with exactly 1 yoctoNEAR.
 
 ```json
 {"token_id":"token.near","receiver_id":"owner.near","amount":"100"}

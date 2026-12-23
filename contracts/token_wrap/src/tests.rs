@@ -124,7 +124,6 @@ fn owner_can_transfer_ownership() {
     context("new-owner.testnet", 1, vec![]);
     contract.set_paused(true);
     assert!(contract.get_state().paused);
-    contract.set_withdraw_receiver(id("new-owner.testnet"), true);
     contract.withdraw(id("underlying.testnet"), id("new-owner.testnet"), U128(5)).detach();
     assert_ft_transfer("underlying.testnet", "new-owner.testnet", 5);
     context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(vec![])]);
@@ -612,7 +611,6 @@ fn owner_adds_wrapped_tokens_and_removes_only_empty_settled_tokens() {
     deposit(&mut contract, "wrapped2.testnet", 25);
     context("owner.testnet", 1, vec![]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_wrapped_token(id("wrapped2.testnet"), false))).is_err());
-    contract.set_withdraw_receiver(id("owner.testnet"), true);
     contract.withdraw(id("wrapped2.testnet"), id("owner.testnet"), U128(25)).detach();
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.set_wrapped_token(id("wrapped2.testnet"), false))).is_err());
     context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(vec![])]);
@@ -787,7 +785,6 @@ fn third_party_can_deposit_either_token_and_owner_can_withdraw_it() {
     assert_eq!(contract.accounting(&id("wrapped.testnet")).available, 25);
 
     context("owner.testnet", 1, vec![]);
-    contract.set_withdraw_receiver(id("owner.testnet"), true);
     contract.withdraw(id("underlying.testnet"), id("owner.testnet"), U128(25)).detach();
     assert_ft_transfer("underlying.testnet", "owner.testnet", 25);
     context("wrap.factory.testnet", 0, vec![PromiseResult::Successful(vec![])]);
@@ -809,7 +806,6 @@ fn pending_input_is_not_withdrawable_and_failed_withdrawal_restores_liquidity() 
     deposit(&mut contract, "wrapped.testnet", 100);
     swap(&mut contract, "underlying.testnet", 70);
     context("owner.testnet", 1, vec![]);
-    contract.set_withdraw_receiver(id("owner.testnet"), true);
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             contract.withdraw(id("underlying.testnet"), id("owner.testnet"), U128(1)).detach();
@@ -852,17 +848,19 @@ fn allowed_receiver_cannot_initiate_withdrawal_without_a_role() {
 }
 
 #[test]
-fn only_owner_manages_withdraw_receivers_and_both_roles_must_use_them() {
+fn owner_controls_operator_withdrawal_receivers() {
     let mut contract = contract();
     deposit(&mut contract, "underlying.testnet", 15);
     context("owner.testnet", 1, vec![]);
     contract.set_operator(id("operator.testnet"), true);
     assert!(contract.get_state().withdraw_receivers.is_empty());
+    context("operator.testnet", 1, vec![]);
     assert_panics_with("Withdrawal receiver is not allowed", || {
         contract.withdraw(id("underlying.testnet"), id("owner.testnet"), U128(5)).detach();
     });
     assert!(get_created_receipts().is_empty());
 
+    context("owner.testnet", 1, vec![]);
     let receiver = id("recipient.testnet");
     assert!(contract.set_withdraw_receiver(id("owner.testnet"), true));
     assert!(contract.set_withdraw_receiver(receiver.clone(), true));
@@ -874,11 +872,16 @@ fn only_owner_manages_withdraw_receivers_and_both_roles_must_use_them() {
         contract.set_withdraw_receiver(receiver.clone(), true);
     });
     assert_panics_with("Withdrawal receiver is not allowed", || {
-        contract.withdraw(id("underlying.testnet"), receiver, U128(5)).detach();
+        contract.withdraw(id("underlying.testnet"), receiver.clone(), U128(5)).detach();
     });
     assert!(get_created_receipts().is_empty());
     let balance = contract.get_state().underlying;
     assert_eq!((balance.available, balance.pending_out), (15, 0));
+
+    context("owner.testnet", 1, vec![]);
+    contract.set_operator(id("owner.testnet"), true);
+    contract.withdraw(id("underlying.testnet"), receiver, U128(5)).detach();
+    assert_ft_transfer("underlying.testnet", "recipient.testnet", 5);
 }
 
 #[test]
@@ -948,7 +951,6 @@ fn upgrade_rejects_non_owner_and_unsettled_transfers() {
     assert_eq!(contract.on_swap_complete(id("underlying.testnet"), id("wrapped.testnet"), U128(20), U128(20), U128(0)), U128(0));
 
     context("owner.testnet", 1, vec![]);
-    contract.set_withdraw_receiver(id("owner.testnet"), true);
     contract.withdraw(id("wrapped.testnet"), id("owner.testnet"), U128(10)).detach();
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.upgrade_to_latest(code_hash()).detach())).is_err());
     context("wrap.factory.testnet", 0, vec![PromiseResult::Failed]);
