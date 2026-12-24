@@ -131,7 +131,15 @@ Wrap and unwrap messages require a positive `min_amount_out`. Pass the
 minimum net output as a decimal string in the output token's smallest unit.
 A swap below that minimum is rejected and refunded.
 
-The owner or an operator calls `withdraw` with exactly 1 yoctoNEAR:
+The owner can withdraw to any receiver. Operators can withdraw only to
+accounts in `get_state().withdraw_receivers`. This list starts empty on
+new wraps and wraps upgraded from versions without a receiver list.
+
+To approve a receiver for operators, the owner calls `set_withdraw_receiver` with
+`{"receiver_id":"owner.near","enabled":true}` and exactly 1 yoctoNEAR.
+Set `enabled` to `false` to remove a receiver.
+
+The owner or an operator calls `withdraw` with exactly 1 yoctoNEAR.
 
 ```json
 {"token_id":"token.near","receiver_id":"owner.near","amount":"100"}
@@ -150,13 +158,14 @@ After adding a wrapped token, call `sync_token_decimals` before enabling swaps
 for that pair. A wrapped token can be removed only after its tracked balance
 is withdrawn and all pending transfers have settled. Removal clears its
 stored decimals and swap ratio.
-Operators can withdraw to any receiver. The owner can call `transfer_ownership` with a
+The owner can call `transfer_ownership` with a
 `new_owner_id` and exactly 1 yoctoNEAR to assign a new owner. The owner can
 also call `set_paused` with `{"paused":true}` or `{"paused":false}` and exactly
 1 yoctoNEAR. While paused, new deposits and swaps fail with a reason; the input
 token's resolver refunds them. Existing transfers still settle, and authorized
 withdrawals remain available.
-Ownership transfer keeps the existing operators; the new owner can revoke them.
+Ownership transfer preserves the operators and withdrawal receivers.
+The new owner can remove either.
 `get_state` returns the owner, operators, underlying token, a map of wrapped
 token IDs to available/in-flight amounts, underlying accounting, pause status,
 and upgrade status. All amounts are JSON decimal strings. Each

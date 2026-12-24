@@ -25,6 +25,7 @@ const WRAPPED_ACCOUNTING_PREFIX: &[u8] = b"wrapped_accounting:";
 const UPGRADING_KEY: &[u8] = b"upgrading";
 const PAUSED_KEY: &[u8] = b"paused";
 const OPERATORS_KEY: &[u8] = b"operators";
+const WITHDRAW_RECEIVERS_KEY: &[u8] = b"withdraw_receivers";
 
 mod fees;
 mod ratios;
@@ -88,6 +89,7 @@ impl TokenAccounting {
 pub struct StateView {
     pub owner_id: AccountId,
     pub operators: Vec<AccountId>,
+    pub withdraw_receivers: Vec<AccountId>,
     pub underlying_token_id: AccountId,
     pub underlying: TokenAccounting,
     pub wrapped: BTreeMap<AccountId, TokenAccounting>,
@@ -144,6 +146,7 @@ impl Contract {
         StateView {
             owner_id: self.owner_id(),
             operators: self.operators().into_iter().collect(),
+            withdraw_receivers: self.withdraw_receivers().into_iter().collect(),
             underlying_token_id: self.underlying_token_id(),
             underlying: self.accounting(&self.underlying_token_id()),
             wrapped: wrapped_token_ids
@@ -189,6 +192,19 @@ impl Contract {
         let changed = if enabled { operators.insert(operator_id) } else { operators.remove(&operator_id) };
         if changed {
             storage_write(OPERATORS_KEY, &operators);
+        }
+        changed
+    }
+
+    #[payable]
+    pub fn set_withdraw_receiver(&mut self, receiver_id: AccountId, enabled: bool) -> bool {
+        assert_one_yocto();
+        assert_eq!(env::predecessor_account_id(), self.owner_id(), "Only owner may manage withdrawal receivers");
+        assert!(!self.is_upgrading(), "Wrap upgrade is pending");
+        let mut receivers = self.withdraw_receivers();
+        let changed = if enabled { receivers.insert(receiver_id) } else { receivers.remove(&receiver_id) };
+        if changed {
+            storage_write(WITHDRAW_RECEIVERS_KEY, &receivers);
         }
         changed
     }
@@ -358,7 +374,10 @@ impl Contract {
     pub fn withdraw(&mut self, token_id: AccountId, receiver_id: AccountId, amount: U128) -> Promise {
         assert_one_yocto();
         let caller_id = env::predecessor_account_id();
-        assert!(caller_id == self.owner_id() || self.operators().contains(&caller_id), "Only owner or operator may withdraw");
+        if caller_id != self.owner_id() {
+            assert!(self.operators().contains(&caller_id), "Only owner or operator may withdraw");
+            assert!(self.withdraw_receivers().contains(&receiver_id), "Withdrawal receiver is not allowed");
+        }
         assert!(!self.is_upgrading(), "Wrap upgrade is pending");
         assert!(amount.0 > 0, "Amount must be positive");
         let mut accounting = self.accounting(&token_id);
@@ -395,6 +414,10 @@ impl Contract {
 
     fn operators(&self) -> BTreeSet<AccountId> {
         storage_read(OPERATORS_KEY)
+    }
+
+    fn withdraw_receivers(&self) -> BTreeSet<AccountId> {
+        storage_read_optional(WITHDRAW_RECEIVERS_KEY).unwrap_or_default()
     }
 
     fn underlying_token_id(&self) -> AccountId {
